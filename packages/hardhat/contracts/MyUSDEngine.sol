@@ -70,36 +70,160 @@ contract MyUSDEngine is Ownable {
     }
 
     // Checkpoint 2: Depositing Collateral & Understanding Value
-    function addCollateral() public payable {}
+        function addCollateral() public payable {
+            if (msg.value == 0) revert Engine__InvalidAmount();
+            s_userCollateral[msg.sender] += msg.value;
+            uint256 ethPrice = i_oracle.getETHMyUSDPrice();
+            emit CollateralAdded(msg.sender, msg.value, ethPrice);
+        }
 
-    function calculateCollateralValue(address user) public view returns (uint256) {}
+        function calculateCollateralValue(address user) public view returns (uint256) {
+            uint256 collateralAmount = s_userCollateral[user];
+            uint256 ethPrice = i_oracle.getETHMyUSDPrice();
+            return (collateralAmount * ethPrice) / PRECISION;
+        }
 
     // Checkpoint 3: Interest Calculation System
-    function _getCurrentExchangeRate() internal view returns (uint256) {}
+    function _getCurrentExchangeRate() internal view returns (uint256) {
+        if (totalDebtShares == 0) {
+            return debtExchangeRate;
+        }
+        uint256 timeElapsed = block.timestamp - lastUpdateTime;
+        if (timeElapsed == 0 || borrowRate == 0) {
+            return debtExchangeRate;
+        }
+        // interest = debtExchangeRate * borrowRate * timeElapsed / SECONDS_PER_YEAR / 10000
+        uint256 interest = (debtExchangeRate * borrowRate * timeElapsed) / SECONDS_PER_YEAR / 10000;
+        return debtExchangeRate + interest;
+    }
 
-    function _accrueInterest() internal {}
+    function _accrueInterest() internal {
+        debtExchangeRate = _getCurrentExchangeRate();
+        lastUpdateTime = block.timestamp;
+    }
 
-    function _getMyUSDToShares(uint256 amount) internal view returns (uint256) {}
+    function _getMyUSDToShares(uint256 amount) internal view returns (uint256) {
+        uint256 currentExchangeRate = _getCurrentExchangeRate();
+        // shares = amount * PRECISION / currentExchangeRate
+        return (amount * PRECISION) / currentExchangeRate;
+    }
 
     // Checkpoint 4: Minting MyUSD & Position Health
-    function getCurrentDebtValue(address user) public view returns (uint256) {}
+    function getCurrentDebtValue(address user) public view returns (uint256) {
+        uint256 shares = s_userDebtShares[user];
+        if (shares == 0) {
+            return 0;
+        }
+        uint256 currentExchangeRate = _getCurrentExchangeRate();
+        return (shares * currentExchangeRate) / PRECISION;
+    }
 
-    function calculatePositionRatio(address user) public view returns (uint256) {}
+    function calculatePositionRatio(address user) public view returns (uint256) {
+        uint256 debtValue = getCurrentDebtValue(user);
+        uint256 collateralValue = calculateCollateralValue(user);
+        if (debtValue == 0) {
+            return type(uint256).max;
+        }
+        return (collateralValue * PRECISION) / debtValue;
+    }
 
-    function _validatePosition(address user) internal view {}
+    function _validatePosition(address user) internal view {
+        uint256 positionRatio = calculatePositionRatio(user);
+        if ((positionRatio * 100) < (COLLATERAL_RATIO * PRECISION)) {
+            revert Engine__UnsafePositionRatio();
+        }
+    }
 
-    function mintMyUSD(uint256 mintAmount) public {}
+    function mintMyUSD(uint256 mintAmount) public {
+        if (mintAmount == 0) revert Engine__InvalidAmount();
+        _accrueInterest();
+        uint256 shares = _getMyUSDToShares(mintAmount);
+        s_userDebtShares[msg.sender] += shares;
+        totalDebtShares += shares;
+        _validatePosition(msg.sender);
+        bool minted = i_myUSD.mintTo(msg.sender, mintAmount);
+        require(minted, "Minting MyUSD failed");
+        emit DebtSharesMinted(msg.sender, mintAmount, shares);
+    }
 
     // Checkpoint 5: Accruing Interest & Managing Borrow Rates
-    function setBorrowRate(uint256 newRate) external onlyRateController {}
+    function setBorrowRate(uint256 newRate) external onlyRateController {
+        if (newRate < i_staking.savingsRate()) {
+            revert Engine__InvalidBorrowRate();
+        }
+        _accrueInterest();
+        borrowRate = newRate;
+        emit BorrowRateUpdated(newRate);
+    }
 
     // Checkpoint 6: Repaying Debt & Withdrawing Collateral
-    function repayUpTo(uint256 amount) public {}
+    function repayUpTo(uint256 amount) public {
+        _accrueInterest();
+        uint256 amountInShares = _getMyUSDToShares(amount);
+        uint256 userShares = s_userDebtShares[msg.sender];
+        uint256 actualRepayAmount = amount;
+        if (amountInShares > userShares) {
+            amountInShares = userShares;
+            actualRepayAmount = getCurrentDebtValue(msg.sender);
+        }
+        if (i_myUSD.balanceOf(msg.sender) < actualRepayAmount) {
+            revert MyUSD__InsufficientBalance();
+        }
+        if (i_myUSD.allowance(msg.sender, address(this)) < actualRepayAmount) {
+            revert MyUSD__InsufficientAllowance();
+        }
+        s_userDebtShares[msg.sender] -= amountInShares;
+        totalDebtShares -= amountInShares;
+        i_myUSD.burnFrom(msg.sender, actualRepayAmount);
+        emit DebtSharesBurned(msg.sender, actualRepayAmount, amountInShares);
+    }
 
-    function withdrawCollateral(uint256 amount) external {}
+    function withdrawCollateral(uint256 amount) external {
+        if (amount == 0) revert Engine__InvalidAmount();
+        if (s_userCollateral[msg.sender] < amount) revert Engine__InsufficientCollateral();
+        s_userCollateral[msg.sender] -= amount;
+        if (s_userDebtShares[msg.sender] > 0) {
+            _validatePosition(msg.sender);
+        }
+        (bool sent, ) = payable(msg.sender).call{value: amount}("");
+        if (!sent) revert Engine__TransferFailed();
+        uint256 ethPrice = i_oracle.getETHMyUSDPrice();
+        emit CollateralWithdrawn(msg.sender, amount, ethPrice);
+    }
 
     // Checkpoint 7: Liquidation - Enforcing System Stability
-    function isLiquidatable(address user) public view returns (bool) {}
+    function isLiquidatable(address user) public view returns (bool) {
+        uint256 positionRatio = calculatePositionRatio(user);
+        return (positionRatio * 100) < (COLLATERAL_RATIO * PRECISION);
+    }
 
-    function liquidate(address user) external {}
+    function liquidate(address user) external {
+        if (!isLiquidatable(user)) revert Engine__NotLiquidatable();
+        _accrueInterest();
+        uint256 userDebtValue = getCurrentDebtValue(user);
+        uint256 userShares = s_userDebtShares[user];
+        uint256 userCollateral = s_userCollateral[user];
+        uint256 collateralValue = calculateCollateralValue(user);
+        if (i_myUSD.balanceOf(msg.sender) < userDebtValue) {
+            revert MyUSD__InsufficientBalance();
+        }
+        if (i_myUSD.allowance(msg.sender, address(this)) < userDebtValue) {
+            revert MyUSD__InsufficientAllowance();
+        }
+        i_myUSD.burnFrom(msg.sender, userDebtValue);
+        totalDebtShares -= userShares;
+        s_userDebtShares[user] = 0;
+        // ile kolateralu pokrywa dług
+        uint256 collateralToCoverDebt = (userDebtValue * userCollateral) / collateralValue;
+        uint256 rewardAmount = (collateralToCoverDebt * LIQUIDATOR_REWARD) / 100;
+        uint256 amountForLiquidator = collateralToCoverDebt + rewardAmount;
+        if (amountForLiquidator > userCollateral) {
+            amountForLiquidator = userCollateral;
+        }
+        s_userCollateral[user] -= amountForLiquidator;
+        (bool sent, ) = payable(msg.sender).call{value: amountForLiquidator}("");
+        if (!sent) revert Engine__TransferFailed();
+        uint256 ethPrice = i_oracle.getETHMyUSDPrice();
+        emit Liquidation(user, msg.sender, amountForLiquidator, userDebtValue, ethPrice);
+    }
 }
